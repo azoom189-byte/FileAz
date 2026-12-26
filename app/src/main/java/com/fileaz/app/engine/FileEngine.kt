@@ -17,13 +17,21 @@ import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.text.Layout
+import android.text.StaticLayout
+import android.text.TextPaint
 import androidx.core.content.FileProvider
+import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
+import com.tom_roush.pdfbox.multipdf.PDFMergerUtility
+import com.tom_roush.pdfbox.pdmodel.PDDocument
+import com.tom_roush.pdfbox.text.PDFTextStripper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.OutputStream
+import java.text.Normalizer
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -32,6 +40,20 @@ import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
 
 object FileEngine {
+
+    @Volatile
+    private var pdfBoxReady = false
+
+    private fun ensurePdfBox(context: Context) {
+        if (!pdfBoxReady) {
+            synchronized(this) {
+                if (!pdfBoxReady) {
+                    PDFBoxResourceLoader.init(context.applicationContext)
+                    pdfBoxReady = true
+                }
+            }
+        }
+    }
 
     fun inspectUri(context: Context, uri: Uri): SelectedFile {
         var name = "file_${System.currentTimeMillis()}"
@@ -159,7 +181,7 @@ object FileEngine {
         onProgress: (Float) -> Unit
     ): ConversionResult = withContext(Dispatchers.IO) {
         val images = files.filter { it.isImage }
-        if (images.isEmpty()) throw IllegalArgumentException("اختر صورة واحدة على الأقل لهذا التحويل")
+        if (images.isEmpty()) throw IllegalArgumentException("اختر صورة واحدة على الأقل للتحويل إلى ${targetExt.uppercase(Locale.ROOT)}")
 
         val format = when (targetExt.lowercase(Locale.ROOT)) {
             "png" -> Bitmap.CompressFormat.PNG
@@ -225,8 +247,45 @@ object FileEngine {
         mergeMode: Boolean,
         onProgress: (Float) -> Unit
     ): ConversionResult = withContext(Dispatchers.IO) {
-        val valid = files.filter { it.isImage || it.isPdf }
-        if (valid.isEmpty()) throw IllegalArgumentException("اختر صورًا أو ملفات PDF للتحويل أو الدمج")
+        val valid = files.filter { it.isImage || it.isPdf || it.isText }
+        if (valid.isEmpty()) throw IllegalArgumentException("اختر صورًا أو ملفات PDF أو نصًا للتحويل أو الدمج")
+
+        // Fast lossless merge when all selected files are PDFs
+        if (valid.all { it.isPdf } && valid.size >= 2) {
+            ensurePdfBox(context)
+            val totalOrig = valid.sumOf { it.sizeBytes }
+            val merger = PDFMergerUtility()
+            val destDoc = PDDocument()
+            val openSources = mutableListOf<PDDocument>()
+            var totalPages = 0
+            try {
+                valid.forEachIndexed { idx, pdfFile ->
+                    context.contentResolver.openInputStream(pdfFile.uri)?.use { input ->
+                        val srcDoc = PDDocument.load(input)
+                        openSources.add(srcDoc)
+                        totalPages += srcDoc.numberOfPages
+                        merger.appendDocument(destDoc, srcDoc)
+                    }
+                    onProgress(((idx + 1).toFloat() / valid.size) * 0.8f)
+                }
+                val outName = "Merged_${timestamp()}.pdf"
+                val (outUri, outSize) = saveOutput(context, outName, "application/pdf") { os ->
+                    destDoc.save(os)
+                }
+                onProgress(1f)
+                return@withContext ConversionResult(
+                    outputUri = outUri,
+                    fileName = outName,
+                    mimeType = "application/pdf",
+                    originalSizeBytes = totalOrig,
+                    outputSizeBytes = outSize,
+                    summary = "تم دمج ${valid.size} ملفات PDF ($totalPages صفحة) بدون فقدان جودة النص"
+                )
+            } finally {
+                destDoc.close()
+                openSources.forEach { runCatching { it.close() } }
+            }
+        }
 
         val totalOrig = valid.sumOf { it.sizeBytes }
         val doc = PdfDocument()
@@ -234,31 +293,39 @@ object FileEngine {
 
         try {
             valid.forEachIndexed { idx, file ->
-                if (file.isImage) {
-                    val bmp = decodeBitmapSafe(context, file.uri, maxDim = 2000)
-                    val pageInfo = PdfDocument.PageInfo.Builder(bmp.width, bmp.height, pageNum++).create()
-                    val page = doc.startPage(pageInfo)
-                    page.canvas.drawColor(Color.WHITE)
-                    page.canvas.drawBitmap(bmp, 0f, 0f, null)
-                    doc.finishPage(page)
-                    bmp.recycle()
-                } else if (file.isPdf) {
-                    context.contentResolver.openFileDescriptor(file.uri, "r")?.use { pfd ->
-                        PdfRenderer(pfd).use { renderer ->
-                            for (p in 0 until renderer.pageCount) {
-                                renderer.openPage(p).use { pdfPage ->
-                                    val scale = 2
-                                    val w = (pdfPage.width * scale).coerceAtMost(2000)
-                                    val h = (pdfPage.height * scale).coerceAtMost(2800)
-                                    val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-                                    bmp.eraseColor(Color.WHITE)
-                                    pdfPage.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                when {
+                    file.isImage -> {
+                        val bmp = decodeBitmapSafe(context, file.uri, maxDim = 2000)
+                        val pageInfo = PdfDocument.PageInfo.Builder(bmp.width, bmp.height, pageNum++).create()
+                        val page = doc.startPage(pageInfo)
+                        page.canvas.drawColor(Color.WHITE)
+                        page.canvas.drawBitmap(bmp, 0f, 0f, null)
+                        doc.finishPage(page)
+                        bmp.recycle()
+                    }
+                    file.isText -> {
+                        val text = context.contentResolver.openInputStream(file.uri)
+                            ?.bufferedReader()?.use { it.readText() } ?: ""
+                        pageNum = drawTextPagesToPdf(doc, text.ifBlank { "(ملف فارغ)" }, pageNum)
+                    }
+                    file.isPdf -> {
+                        context.contentResolver.openFileDescriptor(file.uri, "r")?.use { pfd ->
+                            PdfRenderer(pfd).use { renderer ->
+                                for (p in 0 until renderer.pageCount) {
+                                    renderer.openPage(p).use { pdfPage ->
+                                        val scale = 2
+                                        val w = (pdfPage.width * scale).coerceAtMost(2000)
+                                        val h = (pdfPage.height * scale).coerceAtMost(2800)
+                                        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                                        bmp.eraseColor(Color.WHITE)
+                                        pdfPage.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
 
-                                    val pageInfo = PdfDocument.PageInfo.Builder(w, h, pageNum++).create()
-                                    val outPage = doc.startPage(pageInfo)
-                                    outPage.canvas.drawBitmap(bmp, 0f, 0f, null)
-                                    doc.finishPage(outPage)
-                                    bmp.recycle()
+                                        val pageInfo = PdfDocument.PageInfo.Builder(w, h, pageNum++).create()
+                                        val outPage = doc.startPage(pageInfo)
+                                        outPage.canvas.drawBitmap(bmp, 0f, 0f, null)
+                                        doc.finishPage(outPage)
+                                        bmp.recycle()
+                                    }
                                 }
                             }
                         }
@@ -284,6 +351,64 @@ object FileEngine {
         } finally {
             doc.close()
         }
+    }
+
+    private fun drawTextPagesToPdf(doc: PdfDocument, text: String, startPageNum: Int): Int {
+        val pageW = 595
+        val pageH = 842
+        val margin = 44
+        val contentW = pageW - margin * 2
+        val contentH = pageH - margin * 2
+
+        val paint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.BLACK
+            textSize = 13.5f
+        }
+
+        val fullLayout = StaticLayout.Builder
+            .obtain(text, 0, text.length, paint, contentW)
+            .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+            .setLineSpacing(4f, 1.2f)
+            .setIncludePad(true)
+            .build()
+
+        var pageNum = startPageNum
+        var currentLine = 0
+        val totalLines = fullLayout.lineCount
+
+        while (currentLine < totalLines) {
+            val pageTopY = fullLayout.getLineTop(currentLine)
+            var lastLineOnPage = currentLine
+            while (lastLineOnPage < totalLines &&
+                fullLayout.getLineBottom(lastLineOnPage) - pageTopY <= contentH
+            ) {
+                lastLineOnPage++
+            }
+            if (lastLineOnPage == currentLine) lastLineOnPage++
+
+            val sliceStart = fullLayout.getLineStart(currentLine)
+            val sliceEnd = fullLayout.getLineEnd(lastLineOnPage - 1)
+            val pageText = text.substring(sliceStart, sliceEnd)
+
+            val pageLayout = StaticLayout.Builder
+                .obtain(pageText, 0, pageText.length, paint, contentW)
+                .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+                .setLineSpacing(4f, 1.2f)
+                .setIncludePad(true)
+                .build()
+
+            val pageInfo = PdfDocument.PageInfo.Builder(pageW, pageH, pageNum++).create()
+            val page = doc.startPage(pageInfo)
+            page.canvas.drawColor(Color.WHITE)
+            page.canvas.save()
+            page.canvas.translate(margin.toFloat(), margin.toFloat())
+            pageLayout.draw(page.canvas)
+            page.canvas.restore()
+            doc.finishPage(page)
+
+            currentLine = lastLineOnPage
+        }
+        return pageNum
     }
 
     suspend fun pdfToPng(
@@ -477,37 +602,91 @@ object FileEngine {
         files: List<SelectedFile>,
         onProgress: (Float) -> Unit
     ): ConversionResult = withContext(Dispatchers.IO) {
-        val textFiles = files.filter { it.isText }
-        if (textFiles.isEmpty()) throw IllegalArgumentException("اختر ملفًا نصيًا (TXT, JSON, CSV, HTML, MD)")
-
-        val totalOrig = textFiles.sumOf { it.sizeBytes }
-        val sb = StringBuilder()
-        textFiles.forEachIndexed { idx, file ->
-            if (textFiles.size > 1) {
-                sb.append("=== ").append(file.name).append(" ===\n")
-            }
-            val raw = context.contentResolver.openInputStream(file.uri)?.bufferedReader()?.use { it.readText() } ?: ""
-            val cleaned = if (file.extension == "html" || file.extension == "xml") {
-                raw.replace(Regex("<[^>]*>"), " ").replace(Regex("\\s+"), " ").trim()
-            } else {
-                raw
-            }
-            sb.append(cleaned).append("\n\n")
-            onProgress((idx + 1).toFloat() / textFiles.size * 0.8f)
+        val supported = files.filter { it.isPdf || it.isText }
+        if (supported.isEmpty()) {
+            throw IllegalArgumentException("اختر ملف PDF أو ملفًا نصيًا (TXT, MD, JSON, CSV, HTML) لتحويله إلى TXT")
         }
-        val outName = "${baseNameOf(textFiles.first().name)}_${timestamp()}.txt"
-        val bytes = sb.toString().trim().toByteArray(Charsets.UTF_8)
+
+        val hasPdf = supported.any { it.isPdf }
+        if (hasPdf) ensurePdfBox(context)
+
+        val totalOrig = supported.sumOf { it.sizeBytes }
+        val sb = StringBuilder()
+        var extractedPdfPages = 0
+
+        supported.forEachIndexed { fileIdx, file ->
+            if (supported.size > 1) {
+                sb.append("=== ").append(file.name).append(" ===\n\n")
+            }
+
+            if (file.isPdf) {
+                val inputStream = context.contentResolver.openInputStream(file.uri)
+                    ?: throw IllegalArgumentException("تعذّر قراءة ملف PDF: ${file.name}")
+
+                inputStream.use { stream ->
+                    PDDocument.load(stream).use { doc ->
+                        val pageCount = doc.numberOfPages
+                        val stripper = PDFTextStripper().apply {
+                            sortByPosition = true
+                        }
+                        for (p in 1..pageCount) {
+                            stripper.startPage = p
+                            stripper.endPage = p
+                            val rawPage = stripper.getText(doc) ?: ""
+                            val normalized = Normalizer.normalize(rawPage, Normalizer.Form.NFKC)
+                                .replace("\u0000", "")
+                                .trim()
+                            if (normalized.isNotEmpty()) {
+                                if (pageCount > 1) {
+                                    sb.append("--- صفحة ").append(p).append(" ---\n")
+                                }
+                                sb.append(normalized).append("\n\n")
+                                extractedPdfPages++
+                            }
+                            val fileFrac = (fileIdx.toFloat() + (p.toFloat() / pageCount.coerceAtLeast(1))) / supported.size
+                            onProgress((fileFrac * 0.9f).coerceIn(0.05f, 0.92f))
+                        }
+                    }
+                }
+            } else {
+                val raw = context.contentResolver.openInputStream(file.uri)?.bufferedReader()?.use { it.readText() } ?: ""
+                val cleaned = if (file.extension == "html" || file.extension == "xml") {
+                    raw.replace(Regex("<[^>]*>"), " ").replace(Regex("\\s+"), " ").trim()
+                } else {
+                    raw
+                }
+                sb.append(cleaned).append("\n\n")
+                onProgress(((fileIdx + 1).toFloat() / supported.size) * 0.9f)
+            }
+        }
+
+        val finalText = sb.toString().trim()
+        if (finalText.isEmpty()) {
+            throw IllegalArgumentException(
+                "هذا الـ PDF عبارة عن صفحات مصوّرة (سكان) بدون طبقة نصية قابلة للاستخراج. يمكنك تحويله إلى صور من خيار PDF→PNG."
+            )
+        }
+
+        val outName = "${baseNameOf(supported.first().name)}_${timestamp()}.txt"
+        val bytes = finalText.toByteArray(Charsets.UTF_8)
         val (outUri, outSize) = saveOutput(context, outName, "text/plain") { os ->
             os.write(bytes)
         }
         onProgress(1f)
+
+        val summaryMsg = if (hasPdf) {
+            "تم استخراج النص من $extractedPdfPages صفحة إلى ملف TXT وحُفظ في Downloads/FileAz"
+        } else {
+            "تم تحويل/دمج النصوص في ملف TXT بنجاح"
+        }
+
         ConversionResult(
             outputUri = outUri,
             fileName = outName,
             mimeType = "text/plain",
             originalSizeBytes = totalOrig,
             outputSizeBytes = outSize,
-            summary = "تم تحويل/دمج النصوص في ملف TXT بنجاح"
+            summary = summaryMsg
         )
     }
 

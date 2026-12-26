@@ -3,6 +3,7 @@ package com.fileaz.app.ui
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -31,6 +32,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Archive
 import androidx.compose.material.icons.rounded.AutoFixHigh
+import androidx.compose.material.icons.rounded.BubbleChart
 import androidx.compose.material.icons.rounded.BurstMode
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Compress
@@ -56,12 +58,14 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -71,18 +75,23 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import com.fileaz.app.engine.ConversionResult
 import com.fileaz.app.engine.FileEngine
 import com.fileaz.app.engine.FilterMode
 import com.fileaz.app.engine.SelectedFile
+import com.fileaz.app.engine.SharedFileStore
 import com.fileaz.app.engine.WheelActionId
 import com.fileaz.app.engine.WheelMode
 import com.fileaz.app.engine.WheelSlice
 import com.fileaz.app.engine.formatFileSize
+import com.fileaz.app.overlay.FloatingWheelService
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.Locale
@@ -95,17 +104,40 @@ fun MainScreen(
     onClearFiles: () -> Unit
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
 
     var wheelMode by remember { mutableStateOf(WheelMode.CONVERT) }
     var isProcessing by remember { mutableStateOf(false) }
     var progress by remember { mutableFloatStateOf(0f) }
     var showSuccessTick by remember { mutableStateOf(false) }
-    var lastResult by remember { mutableStateOf<ConversionResult?>(null) }
-    val history = remember { mutableStateListOf<ConversionResult>() }
+    val lastResult by SharedFileStore.lastResult
+    val history = SharedFileStore.history
 
     var cropTarget by remember { mutableStateOf<SelectedFile?>(null) }
     var showFilterPicker by remember { mutableStateOf(false) }
+
+    var bubbleActive by remember {
+        mutableStateOf(FloatingWheelService.isRunning || (FloatingWheelService.isBubblePrefEnabled(context) && Settings.canDrawOverlays(context)))
+    }
+    var waitingForOverlayPerm by remember { mutableStateOf(false) }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                val hasPerm = Settings.canDrawOverlays(context)
+                if (waitingForOverlayPerm && hasPerm) {
+                    waitingForOverlayPerm = false
+                    FloatingWheelService.sendAction(context, FloatingWheelService.ACTION_START)
+                    bubbleActive = true
+                } else {
+                    bubbleActive = FloatingWheelService.isRunning && hasPerm
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     val filePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenMultipleDocuments()
@@ -120,10 +152,10 @@ fun MainScreen(
             WheelSlice(WheelActionId.TO_PNG, "PNG", "صورة", Icons.Rounded.Image, 0xFF3B82F6),
             WheelSlice(WheelActionId.TO_JPG, "JPG", "صورة", Icons.Rounded.Photo, 0xFFE53935),
             WheelSlice(WheelActionId.TO_WEBP, "WEBP", "خفيف", Icons.Rounded.BurstMode, 0xFF10B981),
-            WheelSlice(WheelActionId.TO_PDF, "PDF", "مستند", Icons.Rounded.PictureAsPdf, 0xFFEF4444),
+            WheelSlice(WheelActionId.TO_PDF, "PDF", "صور/نص", Icons.Rounded.PictureAsPdf, 0xFFEF4444),
             WheelSlice(WheelActionId.MERGE_PDF, "دمج PDF", "Merge", Icons.Rounded.Layers, 0xFFF59E0B),
             WheelSlice(WheelActionId.PDF_TO_PNG, "PDF→PNG", "صفحات", Icons.Rounded.PhotoSizeSelectLarge, 0xFF8B5CF6),
-            WheelSlice(WheelActionId.TO_TXT, "TXT", "نص", Icons.Rounded.Description, 0xFF06B6D4),
+            WheelSlice(WheelActionId.TO_TXT, "TXT", "PDF/نص", Icons.Rounded.Description, 0xFF06B6D4),
             WheelSlice(WheelActionId.ONE_ZIP, "One ZIP", "ضغط", Icons.Rounded.Archive, 0xFF22C55E)
         )
     }
@@ -141,6 +173,30 @@ fun MainScreen(
         )
     }
 
+    fun toggleFloatingBubble(enable: Boolean) {
+        if (enable) {
+            if (!Settings.canDrawOverlays(context)) {
+                waitingForOverlayPerm = true
+                Toast.makeText(
+                    context,
+                    "فعّل إذن الظهور فوق التطبيقات الأخرى لـ FileAz ثم ارجع",
+                    Toast.LENGTH_LONG
+                ).show()
+                val intent = Intent(
+                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    Uri.parse("package:${context.packageName}")
+                )
+                runCatching { context.startActivity(intent) }
+                return
+            }
+            FloatingWheelService.sendAction(context, FloatingWheelService.ACTION_START)
+            bubbleActive = true
+        } else {
+            FloatingWheelService.sendAction(context, FloatingWheelService.ACTION_STOP)
+            bubbleActive = false
+        }
+    }
+
     fun runTask(block: suspend ((Float) -> Unit) -> ConversionResult) {
         if (selectedFiles.isEmpty()) {
             Toast.makeText(context, "اختر ملفًا أو أكثر أولاً", Toast.LENGTH_SHORT).show()
@@ -155,8 +211,7 @@ fun MainScreen(
                 val res = block { p -> progress = p }
                 progress = 1f
                 showSuccessTick = true
-                lastResult = res
-                history.add(0, res)
+                SharedFileStore.recordResult(res)
                 delay(1100)
                 showSuccessTick = false
             } catch (e: Exception) {
@@ -209,13 +264,13 @@ fun MainScreen(
 
     val centerTitle = when {
         selectedFiles.isEmpty() -> "اختر ملف"
-        selectedFiles.size == 1 -> "1 × ${selectedFiles.first().extension.uppercase(Locale.ROOT).ifBlank { "FILE" }}"
+        selectedFiles.size == 1 -> "\u200E1 × ${selectedFiles.first().extension.uppercase(Locale.ROOT).ifBlank { "FILE" }}"
         else -> "${selectedFiles.size} ملفات"
     }
     val centerSubtitle = when {
         selectedFiles.isEmpty() -> "أو شارك ملفًا للتطبيق"
-        selectedFiles.size == 1 -> formatFileSize(selectedFiles.first().sizeBytes)
-        else -> formatFileSize(selectedFiles.sumOf { it.sizeBytes })
+        selectedFiles.size == 1 -> "\u200E${formatFileSize(selectedFiles.first().sizeBytes)}"
+        else -> "\u200E${formatFileSize(selectedFiles.sumOf { it.sizeBytes })}"
     }
 
     Surface(
@@ -260,7 +315,68 @@ fun MainScreen(
                         Text("ملفات", fontWeight = FontWeight.Bold, fontSize = 13.sp)
                     }
                 }
-                Spacer(modifier = Modifier.height(14.dp))
+                Spacer(modifier = Modifier.height(12.dp))
+            }
+
+            // Floating Bubble Toggle Card
+            item {
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(
+                            1.dp,
+                            if (bubbleActive) AccentGreen.copy(alpha = 0.55f) else SliceBorder,
+                            RoundedCornerShape(16.dp)
+                        ),
+                    colors = CardDefaults.cardColors(containerColor = SurfaceDark),
+                    shape = RoundedCornerShape(16.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    (if (bubbleActive) AccentGreen else AccentBlue).copy(alpha = 0.16f)
+                                ),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.BubbleChart,
+                                contentDescription = null,
+                                tint = if (bubbleActive) AccentGreen else AccentBlue
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "الدائرة العائمة خارج التطبيق",
+                                color = TextPrimary,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = if (bubbleActive) "مفعّلة • كرة صغيرة على حافة الشاشة" else "كرة مصغّرة تُفتح بلمسة فوق أي تطبيق",
+                                color = if (bubbleActive) AccentGreen else TextSecondary,
+                                fontSize = 11.sp
+                            )
+                        }
+                        Switch(
+                            checked = bubbleActive,
+                            onCheckedChange = { toggleFloatingBubble(it) },
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = Color.White,
+                                checkedTrackColor = AccentGreen
+                            )
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(12.dp))
             }
 
             item {
@@ -306,7 +422,7 @@ fun MainScreen(
                                     fontSize = 12.sp,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.width(120.dp)
+                                    modifier = Modifier.width(130.dp)
                                 )
                                 Spacer(modifier = Modifier.width(4.dp))
                                 Icon(
@@ -320,7 +436,7 @@ fun MainScreen(
                             }
                         }
                     }
-                    Spacer(modifier = Modifier.height(12.dp))
+                    Spacer(modifier = Modifier.height(10.dp))
                 } else {
                     Card(
                         modifier = Modifier
@@ -355,18 +471,17 @@ fun MainScreen(
                                     fontWeight = FontWeight.Bold
                                 )
                                 Text(
-                                    text = "يدعم الصور، PDF، النصوص، وضغط أي ملف إلى ZIP",
+                                    text = "يدعم الصور، PDF⇄TXT، دمج PDF، وضغط ZIP",
                                     color = TextSecondary,
                                     fontSize = 11.sp
                                 )
                             }
                         }
                     }
-                    Spacer(modifier = Modifier.height(12.dp))
+                    Spacer(modifier = Modifier.height(10.dp))
                 }
             }
 
-            // Custom sleek pill switcher (Convert vs Edit) — zero experimental Material3 dependencies
             item {
                 Row(
                     modifier = Modifier
@@ -398,7 +513,7 @@ fun MainScreen(
                         }
                     }
                 }
-                Spacer(modifier = Modifier.height(10.dp))
+                Spacer(modifier = Modifier.height(8.dp))
             }
 
             item {
@@ -427,7 +542,7 @@ fun MainScreen(
             item {
                 AnimatedVisibility(visible = lastResult != null) {
                     lastResult?.let { res ->
-                        Spacer(modifier = Modifier.height(12.dp))
+                        Spacer(modifier = Modifier.height(10.dp))
                         ResultCard(
                             result = res,
                             onOpen = { openUri(context, res.outputUri, res.mimeType) },
@@ -439,7 +554,7 @@ fun MainScreen(
 
             if (history.size > 1) {
                 item {
-                    Spacer(modifier = Modifier.height(18.dp))
+                    Spacer(modifier = Modifier.height(16.dp))
                     Text(
                         text = "التحويلات الأخيرة",
                         color = TextSecondary,
@@ -509,6 +624,7 @@ private fun ResultCard(
     onShare: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val extBadge = result.fileName.substringAfterLast('.', "FILE").uppercase(Locale.ROOT)
     Card(
         modifier = modifier.fillMaxWidth(),
         colors = CardDefaults.cardColors(containerColor = SurfaceDark),
@@ -535,14 +651,30 @@ private fun ResultCard(
             }
             Spacer(modifier = Modifier.width(10.dp))
             Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = result.fileName,
-                    color = TextPrimary,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(AccentBlue.copy(alpha = 0.22f))
+                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                    ) {
+                        Text(
+                            text = extBadge,
+                            color = AccentBlue,
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.ExtraBold
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = result.fileName,
+                        color = TextPrimary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
                 Text(
                     text = result.summary,
                     color = TextSecondary,
@@ -550,9 +682,9 @@ private fun ResultCard(
                     maxLines = 2
                 )
                 val sizeCompare = if (result.originalSizeBytes > 0) {
-                    "${formatFileSize(result.originalSizeBytes)} → ${formatFileSize(result.outputSizeBytes)}"
+                    "\u200E${formatFileSize(result.originalSizeBytes)} → ${formatFileSize(result.outputSizeBytes)}"
                 } else {
-                    formatFileSize(result.outputSizeBytes)
+                    "\u200E${formatFileSize(result.outputSizeBytes)}"
                 }
                 Text(
                     text = sizeCompare,

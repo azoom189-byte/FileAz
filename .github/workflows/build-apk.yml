@@ -51,11 +51,14 @@ jobs:
         continue-on-error: true
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: latest
-          name: FileAz Android (Latest APK)
+          tag_name: v2.0.0
+          name: FileAz v2.0.0 (Final Offline Release)
           body: |
-            ### FileAz — محوّل ومحرّر الملفات السريع بدون إنترنت
-            - قم بتحميل ملف `FileAz-Android.apk` من الأسفل وتثبيته مباشرة على جهاز الأندرويد.
-            - يعمل **100% بدون إنترنت** (لا يطلب حتى إذن الإنترنت).
+            ### FileAz v2.0.0 — الإصدار النهائي المستقر
+            - **دائرة عائمة مصغّرة خارج التطبيق**: تبقى بحجم صغير وشفاف على حافة الشاشة وتُفتح بلمسة واحدة فوق أي تطبيق.
+            - **تحويل PDF إلى TXT حقيقي** (مع دعم الكتب العربية والملفات النصية، وتحويل TXT إلى PDF).
+            - **دمج PDF أصلي بدون فقدان جودة النص**.
+            - **إصلاح كامل لانعكاس لمس الدائرة في اللغة العربية (RTL)**.
+            - يعمل **100% بدون إنترنت** (لا يطلب إذن الإنترنت).
           files: release-output/FileAz-Android.apk
           make_latest: true

@@ -11,9 +11,9 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.absoluteOffset
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
@@ -268,6 +268,7 @@ fun RadialWheel(
                 }
             }
 
+            // Use absoluteOffset so Arabic RTL NEVER mirrors labels away from their touch slices!
             slices.forEachIndexed { idx, slice ->
                 val midAngleRad = Math.toRadians((idx * sweep - 90f).toDouble())
                 val offsetX = (midR * cos(midAngleRad)).roundToInt()
@@ -275,7 +276,7 @@ fun RadialWheel(
                 val isSelected = idx == activeSliceIndex
 
                 Column(
-                    modifier = Modifier.offset { IntOffset(offsetX, offsetY) },
+                    modifier = Modifier.absoluteOffset { IntOffset(offsetX, offsetY) },
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center
                 ) {

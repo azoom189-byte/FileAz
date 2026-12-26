@@ -101,7 +101,7 @@ fun InteractiveCropDialog(
                 val cropW = if (bmp != null) ((right - left) * bmp.width).toInt() else 0
                 val cropH = if (bmp != null) ((bottom - top) * bmp.height).toInt() else 0
                 Text(
-                    text = if (bmp != null) "$cropW × $cropH px  •  اسحب زوايا الإطار" else "جاري تحميل الصورة...",
+                    text = if (bmp != null) "\u200E$cropW × $cropH px  •  اسحب زوايا الإطار" else "جاري تحميل الصورة...",
                     color = TextSecondary,
                     fontSize = 12.sp
                 )

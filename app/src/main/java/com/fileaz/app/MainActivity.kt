@@ -4,29 +4,34 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
-import androidx.compose.runtime.mutableStateListOf
-import com.fileaz.app.engine.FileEngine
-import com.fileaz.app.engine.SelectedFile
+import com.fileaz.app.engine.SharedFileStore
+import com.fileaz.app.overlay.FloatingWheelService
 import com.fileaz.app.ui.FileAzTheme
 import com.fileaz.app.ui.MainScreen
 
 class MainActivity : ComponentActivity() {
 
-    private val selectedFiles = mutableStateListOf<SelectedFile>()
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         handleIncomingIntent(intent)
 
+        if (FloatingWheelService.isBubblePrefEnabled(this) &&
+            Settings.canDrawOverlays(this) &&
+            !FloatingWheelService.isRunning
+        ) {
+            FloatingWheelService.sendAction(this, FloatingWheelService.ACTION_START)
+        }
+
         setContent {
             FileAzTheme {
                 MainScreen(
-                    selectedFiles = selectedFiles,
-                    onAddUris = { uris -> addUris(uris) },
-                    onRemoveFile = { file -> selectedFiles.remove(file) },
-                    onClearFiles = { selectedFiles.clear() }
+                    selectedFiles = SharedFileStore.selectedFiles,
+                    onAddUris = { uris -> addUris(uris, replace = false) },
+                    onRemoveFile = { file -> SharedFileStore.removeFile(file) },
+                    onClearFiles = { SharedFileStore.clearFiles() }
                 )
             }
         }
@@ -49,8 +54,7 @@ class MainActivity : ComponentActivity() {
                     intent.getParcelableExtra(Intent.EXTRA_STREAM)
                 }
                 if (uri != null) {
-                    selectedFiles.clear()
-                    addUris(listOf(uri))
+                    addUris(listOf(uri), replace = true)
                 }
             }
             Intent.ACTION_SEND_MULTIPLE -> {
@@ -61,18 +65,21 @@ class MainActivity : ComponentActivity() {
                     intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
                 }
                 if (!uris.isNullOrEmpty()) {
-                    selectedFiles.clear()
-                    addUris(uris)
+                    addUris(uris, replace = true)
                 }
             }
         }
     }
 
-    private fun addUris(uris: List<Uri>) {
+    private fun addUris(uris: List<Uri>, replace: Boolean) {
         uris.forEach { uri ->
-            if (selectedFiles.none { it.uri == uri }) {
-                selectedFiles.add(FileEngine.inspectUri(this, uri))
+            runCatching {
+                contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
             }
         }
+        SharedFileStore.addUris(this, uris, replace = replace)
     }
 }
