@@ -1,2 +1,11 @@
-# FileAz
-Open-source, offline-first Android file converter and quick editor with a radial wheel UI. Convert images, PDFs, text &amp; ZIP archives directly from the Share Sheet — zero internet permission required.
+# FileAz — محوّل ومحرّر الملفات الدائري للأندرويد (مفتوح المصدر)
+
+تطبيق أندرويد مفتوح المصدر مستوحى من فكرة القائمة الدائرية السريعة (Filee)، يتيح لك تحويل وضغط وتعديل ملفاتك بلمسة واحدة **وبدون إنترنت 100%**.
+
+## المميزات
+- **واجهة دائرية سريعة (Radial Wheel)** بوضعين: **تحويل الصيغ** و **التعديل والضغط**.
+- **يعمل من قائمة المشاركة (Share Sheet)**: شارك أي صورة أو PDF أو ملفات من المعرض أو مدير الملفات إلى FileAz لتظهر الدائرة فورًا.
+- **تحويل الصيغ**: `PNG`، `JPG`، `WEBP`، `PDF`، دمج عدة ملفات `Merge PDF`، تحويل `PDF → PNG`، تحويل النصوص `TXT`، وضغط ملفات متعددة في `One ZIP`.
+- **تعديل سريع**: قص تفاعلي (`Crop`)، تدوير 90°، ضغط حجم الصور، تصغير الأبعاد للنصف (`50%`)، دمج الصور، فلاتر ألوان، وفك ضغط `Unzip`.
+- **خصوصية كاملة**: لا يطلب التطبيق إذن الإنترنت نهائيًا.
+- **بناء تلقائي للـ APK عبر GitHub Actions**: بمجرد رفع المشروع إلى GitHub يتم بناء ملف `FileAz-Android.apk` تلقائيًا في **Releases** و **Actions**.
